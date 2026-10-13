@@ -2048,6 +2048,8 @@ static void msm_geni_serial_set_termios(struct uart_port *uport,
 	}
 
 	IPC_LOG_MSG(port->ipc_log_misc, "%s: baud %d\n", __func__, baud);
+	/* DIAGNOSTIC (2026-10-13, BT HCI hang investigation): see dump_ipc(). */
+	pr_info("msm_geni_serial: %s: baud %d\n", __func__, baud);
 	IPC_LOG_MSG(port->ipc_log_misc, "Tx: trans_cfg%d parity %d\n",
 						tx_trans_cfg, tx_parity_cfg);
 	IPC_LOG_MSG(port->ipc_log_misc, "Rx: trans_cfg%d parity %d",
