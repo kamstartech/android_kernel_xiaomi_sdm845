@@ -256,12 +256,6 @@ static void dump_ipc(void *ipc_ctx, char *prefix, char *string,
 						sizeof(buf), false);
 	ipc_log_string(ipc_ctx, "%s[0x%.10x:%d] : %s", prefix,
 					(unsigned int)addr, size, buf);
-	/* DIAGNOSTIC (2026-10-13, BT HCI hang investigation): mirror to dmesg
-	 * since this ROM's debugfs/ipc_logging frontend isn't available
-	 * post-boot, so the ipc_log_string() above is otherwise unreadable.
-	 * Revert once the BT UART handshake failure is root-caused. */
-	pr_info("msm_geni_serial: %s[0x%.10x:%d] : %s\n", prefix,
-					(unsigned int)addr, size, buf);
 }
 
 static bool device_pending_suspend(struct uart_port *uport)
