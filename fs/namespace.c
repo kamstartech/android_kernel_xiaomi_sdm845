@@ -4199,10 +4199,9 @@ SYSCALL_DEFINE3(fspick, int, dfd, const char __user *, path, unsigned int, flags
 /*
  * mount_setattr(2) -- minimal backport (Kaos).
  *
- * Upstream's real mount_setattr() also handles mount propagation changes
- * (uattr->propagation) and idmapped mounts (uattr->userns_fd), both driven
- * by mnt_hold_writers()/mnt_idmap infrastructure this kernel doesn't carry.
- * Neither is exercised by this target: systemd's hardened units
+ * Upstream's real mount_setattr() also handles idmapped mounts
+ * (uattr->userns_fd), driven by mnt_idmap infrastructure this kernel doesn't
+ * carry.  They aren't exercised by this target: systemd's hardened units
  * (ProtectSystem=strict, ProtectHome=, PrivateTmp=, etc -- confirmed live
  * 2026-09-17 that systemd-logind.service fails to start at all with
  * ExecMainStatus=226/EXIT_NAMESPACE once RestrictNamespaces=yes together
@@ -4214,7 +4213,7 @@ SYSCALL_DEFINE3(fspick, int, dfd, const char __user *, path, unsigned int, flags
  * via AT_RECURSIVE. That's exactly what this implements, by reusing the
  * same mnt_make_readonly()/lock_mount_hash() primitives do_remount()'s own
  * MS_BIND path already uses for mount-local (not superblock-level) flag
- * changes just above -- so a request for propagation changes or idmapped
+ * changes just above, plus change_mnt_propagation() -- so a request for idmapped
  * mounts is rejected with -EINVAL rather than silently ignored, and only
  * the exact V0 struct mount_attr size is accepted (no copy_struct_from_user
  * here -- this kernel predates it -- so a future larger struct from a
@@ -4320,7 +4319,9 @@ SYSCALL_DEFINE5(mount_setattr, int, dfd, const char __user *, path,
 {
         int err;
         int lookup_flags = 0;
+        bool recurse = flags & AT_RECURSIVE;
         struct mount_attr attr;
+        struct mount *root, *m;
         struct path target;
         unsigned int set = 0, clr = 0;
 
@@ -4333,10 +4334,12 @@ SYSCALL_DEFINE5(mount_setattr, int, dfd, const char __user *, path,
         if (copy_from_user(&attr, uattr, sizeof(attr)))
                 return -EFAULT;
 
-        if (attr.propagation)
+        /* At most one propagation type, and nothing else. */
+        if (attr.propagation && !flags_to_propagation_type(attr.propagation))
                 return -EINVAL;
-        if (attr.userns_fd)
+        if (attr.propagation & ~(u64)(MS_SHARED | MS_PRIVATE | MS_SLAVE | MS_UNBINDABLE))
                 return -EINVAL;
+        /* userns_fd only counts with MOUNT_ATTR_IDMAP, which is rejected below. */
 
         err = mount_setattr_attr_to_mnt_flags(attr.attr_set, attr.attr_clr,
                                                &set, &clr);
@@ -4360,25 +4363,39 @@ SYSCALL_DEFINE5(mount_setattr, int, dfd, const char __user *, path,
                 return -EPERM;
         }
 
+        root = real_mount(target.mnt);
         namespace_lock();
-        if (!check_mnt(real_mount(target.mnt))) {
-                namespace_unlock();
-                path_put(&target);
-                return -EINVAL;
+        err = -EINVAL;
+        if (!check_mnt(root) && !is_detached_mnt(root))
+                goto out_unlock;
+        /* Otherwise this would change the whole mount that contains path. */
+        if (target.dentry != target.mnt->mnt_root)
+                goto out_unlock;
+
+        if (attr.propagation == MS_SHARED) {
+                err = invent_group_ids(root, recurse);
+                if (err)
+                        goto out_unlock;
         }
 
-        if (flags & AT_RECURSIVE) {
-                struct mount *root = real_mount(target.mnt);
-                struct mount *m;
-
-                for (m = root; m; m = next_mnt(m, root)) {
-                        err = do_mount_setattr_one(m, set, clr);
-                        if (err)
-                                break;
-                }
-        } else {
-                err = do_mount_setattr_one(real_mount(target.mnt), set, clr);
+        for (m = root; m; m = recurse ? next_mnt(m, root) : NULL) {
+                err = do_mount_setattr_one(m, set, clr);
+                if (err)
+                        break;
         }
+        if (err) {
+                if (attr.propagation == MS_SHARED)
+                        cleanup_group_ids(root, NULL);
+                goto out_unlock;
+        }
+
+        if (attr.propagation) {
+                lock_mount_hash();
+                for (m = root; m; m = recurse ? next_mnt(m, root) : NULL)
+                        change_mnt_propagation(m, attr.propagation);
+                unlock_mount_hash();
+        }
+out_unlock:
         namespace_unlock();
         path_put(&target);
         KAOS_MNTAPI_LOG("mount_setattr dfd=%d -> err=%d", dfd, err);
