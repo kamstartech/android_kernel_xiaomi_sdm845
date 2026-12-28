@@ -12,6 +12,7 @@
 #include <linux/slab.h>
 #include <linux/string.h>
 #include <linux/capability.h>
+#include <linux/security.h>
 #include <linux/mnt_namespace.h>
 /*
  * <linux/mnt_namespace.h> only forward-declares struct mnt_namespace --
@@ -219,6 +220,7 @@ struct fs_context *fs_context_new(struct file_system_type *fs_type,
         if (!fc)
                 return ERR_PTR(-ENOMEM);
 
+        mutex_init(&fc->lock);
         fc->fs_type = fs_type;
         fc->state = FS_CONTEXT_CREATE_PARAMS;
         fc->sb_flags = 0;
@@ -304,6 +306,9 @@ int fs_context_create(struct fs_context *fc)
         fc_apply_mount_flags(mnt, fc->mnt_flags, fc->sb_flags);
         if (!(mnt->mnt_flags & MNT_ATIME_MASK))
                 mnt->mnt_flags |= MNT_RELATIME;
+        /* The parser consumed the options; a reconfigure starts with none. */
+        kfree(fc->data);
+        fc->data = NULL;
         fc->state = FS_CONTEXT_IS_ALIVE;
         return 0;
 }
@@ -317,21 +322,27 @@ int fs_context_reconfigure(struct fs_context *fc)
 
         if (fc->state != FS_CONTEXT_IS_ALIVE)
                 return -EINVAL;
-        if (!fc_may_mount())
-                return -EPERM;
         if (!fc->root_mnt)
                 return -EINVAL;
 
         sb = fc->root_mnt->mnt_sb;
+        if (!ns_capable(sb->s_user_ns, CAP_SYS_ADMIN))
+                return -EPERM;
         data = (fc->data && fc->data[0]) ? fc->data : NULL;
         flags = fc->sb_flags | MS_REMOUNT;
 
-        ret = do_remount_sb2(fc->root_mnt, sb, flags, data, 0);
+        ret = security_sb_remount(sb, data);
         if (ret)
                 return ret;
 
-        fc_apply_mount_flags(fc->root_mnt, fc->mnt_flags, fc->sb_flags);
-        return 0;
+        /* Superblock only: the mount may already be attached and in use. */
+        down_write(&sb->s_umount);
+        ret = do_remount_sb2(fc->root_mnt, sb, flags, data, 0);
+        up_write(&sb->s_umount);
+
+        kfree(fc->data);
+        fc->data = NULL;
+        return ret;
 }
 
 int fs_context_apply_mount_attrs(struct fs_context *fc,
@@ -350,14 +361,7 @@ int fs_context_apply_mount_attrs(struct fs_context *fc,
         if (ret)
                 return ret;
 
-        fc->mnt_flags = mnt_flags;
-        fc->sb_flags = sb_flags;
-
-        if (sb_flags & MS_RDONLY)
-                fc->root_mnt->mnt_sb->s_flags |= MS_RDONLY;
-        else
-                fc->root_mnt->mnt_sb->s_flags &= ~MS_RDONLY;
-
+        /* Attributes belong to this mount, so leave the superblock alone. */
         fc_apply_mount_flags(fc->root_mnt, mnt_flags, sb_flags);
         return 0;
 }

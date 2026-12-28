@@ -4,6 +4,7 @@
 
 #include <linux/fs.h>
 #include <linux/mount.h>
+#include <linux/mutex.h>
 #include <uapi/linux/mount.h>
 
 struct fs_context;
@@ -24,6 +25,7 @@ enum fs_context_state {
  * a legacy-style mount option string that existing filesystems already parse.
  */
 struct fs_context {
+        struct mutex             lock;          /* serialises fsconfig()/fsmount() */
         struct file_system_type *fs_type;
         enum fs_context_state    state;
         unsigned int             sb_flags;      /* MS_* flags */
@@ -31,6 +33,7 @@ struct fs_context {
         char                    *source;        /* source/device string */
         char                    *data;          /* fs-specific option string */
         struct vfsmount         *root_mnt;      /* mount created by CMD_CREATE */
+        bool                     mounted;       /* root_mnt was given out by fsmount() */
 };
 
 extern struct fs_context *fs_context_new(struct file_system_type *fs_type,

@@ -2178,12 +2178,7 @@ static int attach_recursive_mnt(struct mount *source_mnt,
 			 * Matches real mainline's attach_recursive_mnt()
 			 * exactly; this step was the one piece missing here.
 			 *
-			 * Unlike mainline (whose comment says "the caller
-			 * will destroy" -- true for it, since its detached-
-			 * mount fd is a real dentry_open() file checked for
-			 * FMODE_NEED_UNMOUNT generically in fs/file_table.c's
-			 * __fput(), which this backport deliberately doesn't
-			 * touch), nothing else here will ever see this exact
+			 * Nothing else will ever see this exact
 			 * mnt_namespace pointer again once commit_tree()
 			 * below overwrites source_mnt->mnt_ns -- so free it
 			 * ourselves once unlocked, below, rather than leaking
@@ -3685,8 +3680,8 @@ const struct proc_ns_operations mntns_operations = {
  * New mount API backport: fsopen/fsconfig/fsmount/move_mount/open_tree/fspick.
  *
  * This is a minimal implementation targeted at systemd's credential-setup
- * path.  It uses the legacy vfs_kern_mount()/do_remount_sb2() machinery and
- * keeps detached mounts as anon_inode file descriptors.
+ * path.  It uses the legacy vfs_kern_mount()/do_remount_sb2() machinery.
+ * As in mainline, a detached mount fd is an O_PATH fd on the mount's root.
  */
 
 static int fs_context_fops_release(struct inode *inode, struct file *file)
@@ -3762,59 +3757,56 @@ static int kaos_attach_anon_ns(struct mount *mnt)
 }
 
 /*
- * kaos_dissolve_detached_mnt() -- backported from real mainline's
- * dissolve_on_fput(). A detached mount that was never attached anywhere
- * still belongs to the private anon mnt_namespace kaos_attach_anon_ns()
- * gave it -- tear the whole tree down together with that namespace,
- * rather than a plain mntput() (which -- correctly, per
- * mntput_no_expire()'s very first check -- refuses to free anything
- * belonging to a live mnt_ns, anon or not, since that check alone can't
- * distinguish "still sitting in the anon namespace nobody else
- * references" from "properly attached and referenced elsewhere"). If it
- * *was* successfully attached via move_mount(), mnt_ns by this point is
- * the real destination namespace (commit_tree() reassigned it), not the
- * anon one -- is_anon_ns() correctly says no here, and a plain mntput()
- * is exactly right, same as this always did before.
+ * Called by __fput() for FMODE_NEED_UNMOUNT files, before it drops the file's
+ * own reference.  Unmounts a tree that was never attached, which also drops
+ * the reference held by its anon namespace; does nothing if it was attached.
  */
-static void kaos_dissolve_detached_mnt(struct vfsmount *mnt)
+void dissolve_on_fput(struct vfsmount *mnt)
 {
         struct mount *m = real_mount(mnt);
         struct mnt_namespace *ns;
-        u64 dbg_seq = ~0ULL;
 
         namespace_lock();
         lock_mount_hash();
         ns = m->mnt_ns;
-        if (ns)
-                dbg_seq = ns->seq;
-        KAOS_MNTAPI_LOG("dissolve mnt=%p m=%p ns=%p seq=%llu anon=%d",
-                         mnt, m, ns, dbg_seq, ns ? is_anon_ns(ns) : -1);
         if (ns && is_anon_ns(ns))
                 umount_tree(m, UMOUNT_CONNECTED);
         else
                 ns = NULL;
         unlock_mount_hash();
         namespace_unlock();
+        KAOS_MNTAPI_LOG("dissolve m=%p anon=%d", m, ns != NULL);
 
         if (ns)
                 free_mnt_ns(ns);
-        else
-                mntput(mnt);
 }
 
-static int mount_fops_release(struct inode *inode, struct file *file)
+/*
+ * Open an O_PATH fd on the root of a detached mount.  Consumes the anon
+ * namespace's reference on failure; the file takes its own on success.
+ */
+static int kaos_open_detached_mnt(struct vfsmount *mnt, bool cloexec)
 {
-        struct vfsmount *mnt = file->private_data;
+        struct path path = { .mnt = mnt, .dentry = mnt->mnt_root };
+        struct file *file;
+        int fd;
 
-        if (mnt)
-                kaos_dissolve_detached_mnt(mnt);
-        return 0;
+        fd = get_unused_fd_flags(cloexec ? O_CLOEXEC : 0);
+        if (fd < 0) {
+                dissolve_on_fput(mnt);
+                return fd;
+        }
+
+        file = dentry_open(&path, O_PATH, current_cred());
+        if (IS_ERR(file)) {
+                put_unused_fd(fd);
+                dissolve_on_fput(mnt);
+                return PTR_ERR(file);
+        }
+        file->f_mode |= FMODE_NEED_UNMOUNT;
+        fd_install(fd, file);
+        return fd;
 }
-
-static const struct file_operations mount_fops = {
-        .release        = mount_fops_release,
-        .llseek         = no_llseek,
-};
 
 SYSCALL_DEFINE2(fsopen, const char __user *, fsname, unsigned int, flags)
 {
@@ -3921,51 +3913,32 @@ SYSCALL_DEFINE5(fsconfig, int, fd, unsigned int, cmd, const char __user *, _key,
                 return -EINVAL;
         }
 
+        fc = fs_context_from_fd(fd, &file);
+        if (IS_ERR(fc)) {
+                ret = PTR_ERR(fc);
+                goto out;
+        }
+
+        mutex_lock(&fc->lock);
         switch (cmd) {
         case FSCONFIG_SET_FLAG:
-                fc = fs_context_from_fd(fd, &file);
-                if (IS_ERR(fc)) {
-                        ret = PTR_ERR(fc);
-                        break;
-                }
                 ret = fs_context_set_flag(fc, key);
-                fput(file);
                 break;
-
         case FSCONFIG_SET_STRING:
-                fc = fs_context_from_fd(fd, &file);
-                if (IS_ERR(fc)) {
-                        ret = PTR_ERR(fc);
-                        break;
-                }
                 ret = fs_context_set_string(fc, key, value);
-                fput(file);
                 break;
-
         case FSCONFIG_CMD_CREATE:
         case FSCONFIG_CMD_CREATE_EXCL:
-                fc = fs_context_from_fd(fd, &file);
-                if (IS_ERR(fc)) {
-                        ret = PTR_ERR(fc);
-                        break;
-                }
                 ret = fs_context_create(fc);
-                fput(file);
                 break;
-
         case FSCONFIG_CMD_RECONFIGURE:
-                fc = fs_context_from_fd(fd, &file);
-                if (IS_ERR(fc)) {
-                        ret = PTR_ERR(fc);
-                        break;
-                }
                 ret = fs_context_reconfigure(fc);
-                fput(file);
                 break;
-
         default:
                 ret = -EINVAL;
         }
+        mutex_unlock(&fc->lock);
+        fput(file);
 
 out:
         kfree(key);
@@ -3979,7 +3952,7 @@ SYSCALL_DEFINE3(fsmount, int, fd, unsigned int, flags, unsigned int, attr_flags)
         struct file *file;
         struct fs_context *fc;
         struct vfsmount *mnt;
-        int newfd, ret;
+        int ret;
 
         if (flags & ~FSMOUNT_CLOEXEC)
                 return -EINVAL;
@@ -3988,36 +3961,35 @@ SYSCALL_DEFINE3(fsmount, int, fd, unsigned int, flags, unsigned int, attr_flags)
         if (IS_ERR(fc))
                 return PTR_ERR(fc);
 
+        if (!may_mount()) {
+                fput(file);
+                return -EPERM;
+        }
+
+        mutex_lock(&fc->lock);
+        ret = -EBUSY;
+        if (fc->mounted)
+                goto out_unlock;
+
         ret = fs_context_apply_mount_attrs(fc, attr_flags);
-        if (ret) {
-                fput(file);
-                return ret;
-        }
+        if (ret)
+                goto out_unlock;
 
-        if (!fc->root_mnt) {
-                fput(file);
-                return -EINVAL;
-        }
+        /* This reference belongs to the namespace the mount lives in. */
         mnt = mntget(fc->root_mnt);
-        fput(file);
-
         ret = kaos_attach_anon_ns(real_mount(mnt));
         if (ret) {
                 mntput(mnt);
-                KAOS_MNTAPI_LOG("fsmount fd=%d attach_anon_ns -> err=%d", fd, ret);
-                return ret;
+                goto out_unlock;
         }
+        fc->mounted = true;
 
-        KAOS_MNTAPI_LOG("fsmount fd=%d mnt=%p mnt_ns=%p shared=%d",
-                         fd, real_mount(mnt), real_mount(mnt)->mnt_ns,
-                         IS_MNT_SHARED(real_mount(mnt)));
-
-        newfd = anon_inode_getfd("mount", &mount_fops, mnt,
-                                 O_RDWR | (flags & FSMOUNT_CLOEXEC ? O_CLOEXEC : 0));
-        if (newfd < 0)
-                kaos_dissolve_detached_mnt(mnt);
-        KAOS_MNTAPI_LOG("fsmount fd=%d -> newfd=%d", fd, newfd);
-        return newfd;
+        ret = kaos_open_detached_mnt(mnt, flags & FSMOUNT_CLOEXEC);
+out_unlock:
+        mutex_unlock(&fc->lock);
+        fput(file);
+        KAOS_MNTAPI_LOG("fsmount fd=%d -> %d", fd, ret);
+        return ret;
 }
 
 SYSCALL_DEFINE3(open_tree, int, dfd, const char __user *, path, unsigned int, flags)
@@ -4111,7 +4083,7 @@ SYSCALL_DEFINE3(open_tree, int, dfd, const char __user *, path, unsigned int, fl
         if (error) {
                 /*
                  * mnt_ns is still NULL here (attach itself is what failed),
-                 * so this isn't kaos_dissolve_detached_mnt()'s is_anon_ns()
+                 * so this isn't dissolve_on_fput()'s is_anon_ns()
                  * case -- tear down directly, same as attach_recursive_mnt()'s
                  * own out_cleanup_ids path does for an unattached tree.
                  */
@@ -4127,40 +4099,23 @@ SYSCALL_DEFINE3(open_tree, int, dfd, const char __user *, path, unsigned int, fl
         KAOS_MNTAPI_LOG("open_tree(clone) dfd=%d flags=%u mnt=%p mnt_ns=%p shared=%d",
                          dfd, flags, mnt, mnt->mnt_ns, IS_MNT_SHARED(mnt));
 
-        fd = anon_inode_getfd("mount", &mount_fops, &mnt->mnt,
-                              O_RDWR | (flags & OPEN_TREE_CLOEXEC ? O_CLOEXEC : 0));
-        if (fd < 0) {
-                kaos_dissolve_detached_mnt(&mnt->mnt);
-                KAOS_MNTAPI_LOG("open_tree(clone) dfd=%d -> fd=%d", dfd, fd);
-                return fd;
-        }
+        fd = kaos_open_detached_mnt(&mnt->mnt, flags & OPEN_TREE_CLOEXEC);
         KAOS_MNTAPI_LOG("open_tree(clone) dfd=%d -> fd=%d", dfd, fd);
         return fd;
 }
 
-static struct mount *mount_from_fd(int fd, struct file **filep)
+/* Is this mount still in the anon namespace of an unattached mount fd? */
+static bool is_detached_mnt(struct mount *mnt)
 {
-        struct file *file = fget(fd);
-        struct mount *mnt;
-
-        if (!file)
-                return ERR_PTR(-EBADF);
-        if (file->f_op != &mount_fops) {
-                fput(file);
-                return ERR_PTR(-EINVAL);
-        }
-        mnt = real_mount(file->private_data);
-        *filep = file;
-        return mnt;
+        return mnt->mnt_ns && is_anon_ns(mnt->mnt_ns);
 }
 
 SYSCALL_DEFINE5(move_mount, int, from_dfd, const char __user *, from_path,
                 int, to_dfd, const char __user *, to_path,
                 unsigned int, flags)
 {
-        struct file *file;
         struct mount *source_mnt;
-        struct path p;
+        struct path from, p;
         struct mountpoint *mp;
         int lookup_flags = 0;
         int ret;
@@ -4175,25 +4130,11 @@ SYSCALL_DEFINE5(move_mount, int, from_dfd, const char __user *, from_path,
         if (!(flags & MOVE_MOUNT_F_EMPTY_PATH))
                 return -EINVAL; /* only detached mount-fd sources are handled */
 
-        source_mnt = mount_from_fd(from_dfd, &file);
-        if (IS_ERR(source_mnt))
-                return PTR_ERR(source_mnt);
-
-        /*
-         * Take our own reference to the source mount before releasing the
-         * file.  The fd may be closed by another thread while we sleep in
-         * user_path_at()/lock_mount(), and the mount fd release path would
-         * then drop the last reference and free a detached mount out from
-         * under us.
-         */
-        mntget(&source_mnt->mnt);
-
-        /* Once attached, a mount fd cannot be moved again. */
-        if (mnt_has_parent(source_mnt)) {
-                ret = -EBUSY;
-                goto out_mntput;
-        }
-        fput(file);
+        /* The path reference keeps the source alive if its fd is closed. */
+        ret = user_path_at(from_dfd, from_path, LOOKUP_EMPTY, &from);
+        if (ret)
+                return ret;
+        source_mnt = real_mount(from.mnt);
 
         if (to_dfd == -EBADF)
                 to_dfd = AT_FDCWD;
@@ -4205,23 +4146,28 @@ SYSCALL_DEFINE5(move_mount, int, from_dfd, const char __user *, from_path,
 
         ret = user_path_at(to_dfd, to_path, lookup_flags, &p);
         if (ret)
-                goto out_mntput;
+                goto out_from;
 
         if (!may_mount()) {
                 path_put(&p);
                 ret = -EPERM;
-                goto out_mntput;
+                goto out_from;
         }
 
         mp = lock_mount(&p);
         ret = PTR_ERR(mp);
         if (IS_ERR(mp)) {
                 path_put(&p);
-                goto out_mntput;
+                goto out_from;
         }
 
         ret = -EINVAL;
         if (!check_mnt(real_mount(p.mnt)))
+                goto out_unlock;
+        /* Only the root of a mount that is still detached can be moved. */
+        if (!is_detached_mnt(source_mnt) ||
+            source_mnt->mnt_ns->root != source_mnt ||
+            from.dentry != from.mnt->mnt_root)
                 goto out_unlock;
         if (d_is_dir(p.dentry) != d_is_dir(source_mnt->mnt.mnt_root))
                 goto out_unlock;
@@ -4238,8 +4184,8 @@ SYSCALL_DEFINE5(move_mount, int, from_dfd, const char __user *, from_path,
 out_unlock:
         unlock_mount(mp);
         path_put(&p);
-out_mntput:
-        mntput(&source_mnt->mnt);
+out_from:
+        path_put(&from);
         KAOS_MNTAPI_LOG("move_mount from_dfd=%d to_dfd=%d flags=%u -> ret=%d",
                          from_dfd, to_dfd, flags, ret);
         return ret;

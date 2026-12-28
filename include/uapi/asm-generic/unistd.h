@@ -783,10 +783,7 @@ __SYSCALL(__NR_clone3, sys_clone3)
  *   killed by its own unit's start timeout) -- util-linux's mount and
  *   systemd's own tools are common openat2() callers for safe,
  *   symlink-race-resistant path resolution. See fs/open.c's
- *   sys_openat2() for exactly how much of it is implemented here (the
- *   plain resolve=0 case only, reusing do_sys_open() -- the RESOLVE_*
- *   path-walk-time restriction flags are rejected with -EOPNOTSUPP
- *   rather than silently granting less restriction than requested).
+ *   sys_openat2(); the RESOLVE_* rules are enforced in fs/namei.c.
  *
  * __NR_mount_setattr keeps its real upstream number (442) rather than
  * being renumbered down, in case a later backport fills the three

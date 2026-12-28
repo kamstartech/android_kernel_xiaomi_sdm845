@@ -1116,7 +1116,8 @@ struct file *filp_clone_open(struct file *oldfile)
 }
 EXPORT_SYMBOL(filp_clone_open);
 
-long do_sys_open(int dfd, const char __user *filename, int flags, umode_t mode)
+static long __do_sys_open(int dfd, const char __user *filename, int flags,
+			  umode_t mode, int resolve_flags)
 {
 	struct open_flags op;
 	int fd = build_open_flags(flags, mode, &op);
@@ -1124,6 +1125,7 @@ long do_sys_open(int dfd, const char __user *filename, int flags, umode_t mode)
 
 	if (fd)
 		return fd;
+	op.lookup_flags |= resolve_flags;
 
 	tmp = getname(filename);
 	if (IS_ERR(tmp))
@@ -1142,6 +1144,11 @@ long do_sys_open(int dfd, const char __user *filename, int flags, umode_t mode)
 	}
 	putname(tmp);
 	return fd;
+}
+
+long do_sys_open(int dfd, const char __user *filename, int flags, umode_t mode)
+{
+	return __do_sys_open(dfd, filename, flags, mode, 0);
 }
 
 SYSCALL_DEFINE3(open, const char __user *, filename, int, flags, umode_t, mode)
@@ -1168,21 +1175,19 @@ SYSCALL_DEFINE4(openat, int, dfd, const char __user *, filename, int, flags,
  * but then hung indefinitely rather than exiting -- both are typical
  * openat2() callers (safe, symlink-race-resistant path resolution).
  *
- * Only the plain case -- how->resolve == 0, i.e. "behave like openat()"
- * -- is implemented, by extracting flags/mode from the how struct and
- * reusing the existing do_sys_open(). None of the RESOLVE_* path-walk-
- * time restriction flags (RESOLVE_BENEATH, RESOLVE_IN_ROOT, etc.) are
- * enforced -- doing so correctly means threading extra state through
- * every step of namei.c's path walk, real security-sensitive work well
- * beyond this device's actual need. A caller that asks for one of those
- * guarantees gets -EOPNOTSUPP rather than a silent, weaker-than-
- * requested open -- callers depending on this device's mundane path
- * resolution (mount, systemd-modules-load) don't set any resolve bits.
+ * The RESOLVE_* rules are enforced during the path walk in fs/namei.c, ported
+ * from mainline 5.6.  RESOLVE_CACHED (5.12) always reports -EAGAIN, which tells
+ * the caller to retry without it.
  */
+#define VALID_RESOLVE_FLAGS \
+	(RESOLVE_NO_XDEV | RESOLVE_NO_MAGICLINKS | RESOLVE_NO_SYMLINKS | \
+	 RESOLVE_BENEATH | RESOLVE_IN_ROOT | RESOLVE_CACHED)
+
 SYSCALL_DEFINE4(openat2, int, dfd, const char __user *, filename,
 		struct open_how __user *, uhow, size_t, usize)
 {
 	struct open_how how;
+	int resolve_flags = 0;
 	int flags;
 	int err;
 
@@ -1195,8 +1200,11 @@ SYSCALL_DEFINE4(openat2, int, dfd, const char __user *, filename,
 	if (err)
 		return err;
 
-	if (how.resolve != 0)
-		return -EOPNOTSUPP;
+	if (how.resolve & ~((__u64)VALID_RESOLVE_FLAGS))
+		return -EINVAL;
+	/* Scoping flags are mutually exclusive. */
+	if ((how.resolve & RESOLVE_BENEATH) && (how.resolve & RESOLVE_IN_ROOT))
+		return -EINVAL;
 	if (how.flags & ~((__u64)VALID_OPEN_FLAGS))
 		return -EINVAL;
 	/*
@@ -1210,11 +1218,25 @@ SYSCALL_DEFINE4(openat2, int, dfd, const char __user *, filename,
 	if (how.mode & ~((__u64)S_IALLUGO))
 		return -EINVAL;
 
+	if (how.resolve & RESOLVE_CACHED)
+		return -EAGAIN;
+	if (how.resolve & RESOLVE_NO_XDEV)
+		resolve_flags |= LOOKUP_NO_XDEV;
+	if (how.resolve & RESOLVE_NO_MAGICLINKS)
+		resolve_flags |= LOOKUP_NO_MAGICLINKS;
+	if (how.resolve & RESOLVE_NO_SYMLINKS)
+		resolve_flags |= LOOKUP_NO_SYMLINKS;
+	if (how.resolve & RESOLVE_BENEATH)
+		resolve_flags |= LOOKUP_BENEATH;
+	if (how.resolve & RESOLVE_IN_ROOT)
+		resolve_flags |= LOOKUP_IN_ROOT;
+
 	flags = (int)how.flags;
 	if (force_o_largefile())
 		flags |= O_LARGEFILE;
 
-	return do_sys_open(dfd, filename, flags, (umode_t)how.mode);
+	return __do_sys_open(dfd, filename, flags, (umode_t)how.mode,
+			     resolve_flags);
 }
 
 #ifndef __alpha__
