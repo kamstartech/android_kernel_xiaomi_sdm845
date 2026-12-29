@@ -603,6 +603,9 @@ madvise_vma(struct vm_area_struct *vma, struct vm_area_struct **prev,
 		 */
 		if (get_nr_swap_pages() > 0)
 			return madvise_free(vma, prev, start, end);
+		/* DONTNEED would keep the old data of shared or file memory. */
+		if (!vma_is_anonymous(vma))
+			return -EINVAL;
 		/* passthrough */
 	case MADV_DONTNEED:
 		return madvise_dontneed(vma, prev, start, end);
