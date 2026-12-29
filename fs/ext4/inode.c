@@ -4046,7 +4046,6 @@ int ext4_update_disksize_before_punch(struct inode *inode, loff_t offset,
 
 int ext4_punch_hole(struct inode *inode, loff_t offset, loff_t length)
 {
-#if 0
 	struct super_block *sb = inode->i_sb;
 	ext4_lblk_t first_block, stop_block;
 	struct address_space *mapping = inode->i_mapping;
@@ -4055,6 +4054,10 @@ int ext4_punch_hole(struct inode *inode, loff_t offset, loff_t length)
 	handle_t *handle;
 	unsigned int credits;
 	int ret = 0;
+
+	/* Off unless /sys/fs/ext4/<disk>/punch_hole is 1 (b/28760453). */
+	if (!sbi->s_punch_hole)
+		return -EOPNOTSUPP;
 
 	if (!S_ISREG(inode->i_mode))
 		return -EOPNOTSUPP;
@@ -4100,8 +4103,12 @@ int ext4_punch_hole(struct inode *inode, loff_t offset, loff_t length)
 	/*
 	 * For punch hole the length + offset needs to be within one block
 	 * before last range. Adjust the length if it goes beyond that limit.
+	 * Files with extents can be larger than the bitmap limit.
 	 */
-	max_length = sbi->s_bitmap_maxbytes - inode->i_sb->s_blocksize;
+	if (ext4_test_inode_flag(inode, EXT4_INODE_EXTENTS))
+		max_length = sb->s_maxbytes;
+	else
+		max_length = sbi->s_bitmap_maxbytes - sb->s_blocksize;
 	if (offset + length > max_length)
 		length = max_length - offset;
 
@@ -4195,12 +4202,6 @@ out_dio:
 out_mutex:
 	inode_unlock(inode);
 	return ret;
-#else
-	/*
-	 * Disabled as per b/28760453
-	 */
-	return -EOPNOTSUPP;
-#endif
 }
 
 int ext4_inode_attach_jinode(struct inode *inode)
