@@ -3034,6 +3034,9 @@ long tty_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 		tty_warn_deprecated_flags(p);
 		break;
 	case TIOCGPTPEER:
+		/* Same number as TIOCPMGET, which serial drivers must still get */
+		if (tty->driver->type != TTY_DRIVER_TYPE_PTY)
+			break;
 		/* Special because the struct file is needed */
 		return ptm_open_peer(file, tty, (int)arg);
 	}
