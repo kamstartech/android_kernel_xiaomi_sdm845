@@ -752,8 +752,8 @@ __SYSCALL(__NR_pidfd_open, sys_pidfd_open)
 __SYSCALL(__NR_clone3, sys_clone3)
 
 /*
- * 438, 440, 441 are intentionally left unused here (pidfd_getfd,
- * process_madvise, process_mrelease upstream).
+ * 440 and 441 are intentionally left unused here (process_madvise and
+ * epoll_pwait2 upstream).
  *
  * 436 (close_range), 437 (openat2) and 439 (faccessat2) WERE filled in
  * below -- confirmed live 2026-09-26 booting Kali's systemd 261 cold:
@@ -786,13 +786,15 @@ __SYSCALL(__NR_clone3, sys_clone3)
  *   sys_openat2(); the RESOLVE_* rules are enforced in fs/namei.c.
  *
  * __NR_mount_setattr keeps its real upstream number (442) rather than
- * being renumbered down, in case a later backport fills the three
- * remaining gaps (438, 440, 441) too.
+ * being renumbered down, in case a later backport fills the two
+ * remaining gaps (440, 441) too.
  */
 #define __NR_close_range 436
 __SYSCALL(__NR_close_range, sys_close_range)
 #define __NR_openat2 437
 __SYSCALL(__NR_openat2, sys_openat2)
+#define __NR_pidfd_getfd 438
+__SYSCALL(__NR_pidfd_getfd, sys_pidfd_getfd)
 #define __NR_faccessat2 439
 __SYSCALL(__NR_faccessat2, sys_faccessat2)
 #define __NR_mount_setattr 442
