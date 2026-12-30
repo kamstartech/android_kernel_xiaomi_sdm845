@@ -23,6 +23,8 @@
 #include <linux/socket.h>
 #include <linux/skbuff.h>
 #include <linux/netlink.h>
+#include <linux/uuid.h>
+#include <linux/ctype.h>
 #include <net/sock.h>
 #include <net/net_namespace.h>
 
@@ -52,37 +54,102 @@ static const char *kobject_actions[] = {
 	[KOBJ_OFFLINE] =	"offline",
 };
 
-/**
- * kobject_action_type - translate action string to numeric type
- *
- * @buf: buffer containing the action string, newline is ignored
- * @len: length of buffer
- * @type: pointer to the location to store the action type
- *
- * Returns 0 if the action string was recognized.
- */
-int kobject_action_type(const char *buf, size_t count,
-			enum kobject_action *type)
+/* KEY=value pairs accepted after the UUID */
+#define SYNTH_MAX_ARGS	8
+
+static int kobject_action_type(const char *buf, size_t count,
+			       enum kobject_action *type)
 {
 	enum kobject_action action;
-	int ret = -EINVAL;
+
+	if (!count)
+		return -EINVAL;
+
+	for (action = 0; action < ARRAY_SIZE(kobject_actions); action++) {
+		if (strlen(kobject_actions[action]) == count &&
+		    !strncmp(kobject_actions[action], buf, count)) {
+			*type = action;
+			return 0;
+		}
+	}
+	return -EINVAL;
+}
+
+/* Turns "UUID [KEY=value ...]" into SYNTH_UUID and SYNTH_ARG_ variables. */
+static int synth_uevent_args(char *args, char *envp[])
+{
+	char *arg = strsep(&args, " ");
+	int n = 0;
+
+	if (strlen(arg) != UUID_STRING_LEN || !uuid_is_valid(arg))
+		return -EINVAL;
+
+	envp[n] = kasprintf(GFP_KERNEL, "SYNTH_UUID=%s", arg);
+	if (!envp[n++])
+		return -ENOMEM;
+
+	while ((arg = strsep(&args, " "))) {
+		const char *p = arg;
+
+		if (n > SYNTH_MAX_ARGS)
+			return -EINVAL;
+		while (isalnum(*p))
+			p++;
+		if (p == arg || *p++ != '=' || !isalnum(*p))
+			return -EINVAL;
+		while (isalnum(*p))
+			p++;
+		if (*p)
+			return -EINVAL;
+
+		envp[n] = kasprintf(GFP_KERNEL, "SYNTH_ARG_%s", arg);
+		if (!envp[n++])
+			return -ENOMEM;
+	}
+	return 0;
+}
+
+/**
+ * kobject_synth_uevent - send a uevent requested through a uevent file
+ *
+ * @kobj: struct kobject the uevent is for
+ * @buf: "ACTION" or "ACTION UUID [KEY=value ...]", newline is ignored
+ * @count: length of buffer
+ *
+ * Returns 0 if the request was understood, or a negative error.
+ */
+int kobject_synth_uevent(struct kobject *kobj, const char *buf, size_t count)
+{
+	char *envp[SYNTH_MAX_ARGS + 2] = { NULL };
+	enum kobject_action action;
+	const char *space;
+	char *args;
+	int i, ret;
 
 	if (count && (buf[count-1] == '\n' || buf[count-1] == '\0'))
 		count--;
 
-	if (!count)
-		goto out;
+	space = memchr(buf, ' ', count);
+	ret = kobject_action_type(buf, space ? space - buf : count, &action);
+	if (ret)
+		return ret;
 
-	for (action = 0; action < ARRAY_SIZE(kobject_actions); action++) {
-		if (strncmp(kobject_actions[action], buf, count) != 0)
-			continue;
-		if (kobject_actions[action][count] != '\0')
-			continue;
-		*type = action;
-		ret = 0;
-		break;
+	if (!space) {
+		kobject_uevent(kobj, action);
+		return 0;
 	}
-out:
+
+	args = kstrndup(space + 1, count - (space + 1 - buf), GFP_KERNEL);
+	if (!args)
+		return -ENOMEM;
+
+	ret = synth_uevent_args(args, envp);
+	if (!ret)
+		kobject_uevent_env(kobj, action, envp);
+
+	for (i = 0; envp[i]; i++)
+		kfree(envp[i]);
+	kfree(args);
 	return ret;
 }
 
